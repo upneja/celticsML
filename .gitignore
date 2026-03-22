@@ -1,0 +1,9 @@
+data/
+output/
+logs/
+__pycache__/
+*.pyc
+.env
+.venv/
+node_modules/
+site/dist/
