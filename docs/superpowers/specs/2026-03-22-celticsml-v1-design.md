@@ -150,7 +150,7 @@ Each prediction includes:
 - The baseline number
 - The reason for deviation
 - The data source for post-game verification
-- Confidence level (used for internal calibration tracking)
+- Confidence level: derived from sample size and effect size, not vibes. Scale: **High** (100+ possessions, effect > 1.5 sigma), **Medium** (50-100 possessions, effect > 1.0 sigma), **Low** (30-50 possessions or effect 0.5-1.0 sigma). Below 30 possessions or <0.5 sigma: don't make the prediction.
 
 ### Module 4: Post-Game Grader
 
@@ -168,11 +168,20 @@ Each prediction includes:
 ### Module 5: Novel Metrics
 
 **Clutch Predictability Index**:
-- Pull `SynergyPlayTypes` for each team (11 play types with `POSS_PCT`)
-- Filter play-by-play for clutch time (last 5 min, within 5 points) → classify clutch possessions by play type using shot location + event descriptions as proxies
-- Compute Shannon entropy: `H = -sum(p_i * log2(p_i))` for clutch vs. non-clutch distributions
-- The DROP in entropy = "predictability tax" in crunch time
-- Rank all 30 teams weekly
+
+*The challenge*: Synergy play types are season-level aggregates only — no per-possession classification. We cannot directly compute play-type distributions in clutch time from Synergy data.
+
+*The solution*: Use a heuristic classifier on `pbpstats` possession-level data + play-by-play action descriptions. Classification tiers:
+- **High confidence** (classifiable from PBP): Transition (short possession after live-ball turnover/rebound, <8 sec), Post-up (action description contains "post up"/"hook"/"fadeaway" from the block), Cut/Putback (offensive rebound → immediate shot, or "cutting layup"/"alley oop" in description)
+- **Medium confidence** (inferable from context): Isolation (single player usage, no assist, >7 seconds of clock, non-transition), Spot-up (catch-and-shoot with assist, player stationary per shot description)
+- **Not classifiable from PBP**: PnR ball handler vs. PnR roll man, Handoff, Off-screen (these require tracking data to distinguish)
+- **Taxonomy**: Collapse 11 Synergy types → 6 classifiable types: {Transition, Isolation, Post-up, Spot-up, Cut/Putback, Other}. "Other" is a catch-all for PnR/handoff/off-screen actions.
+- **Expected coverage**: ~60-70% of possessions get a specific label; 30-40% fall into "Other"
+- **Validation**: Compare our season-level distribution against Synergy's known distribution. If our Isolation rate is 8% and Synergy says 8.5%, classifier is working. If they diverge >3 percentage points, recalibrate heuristics.
+
+*The metric*: Compute Shannon entropy `H = -sum(p_i * log2(p_i))` on this 6-type distribution for clutch (last 5 min, within 5 points) vs. non-clutch possessions. The DROP in entropy = "predictability tax" in crunch time. Rank all 30 teams weekly.
+
+*Fallback*: If heuristic classification proves too noisy after validation, pivot to a simpler but still novel metric: **clutch shot-type entropy** using shot location zones (6 zones from `ShotChartDetail`) instead of play types. This requires zero classification — just shot chart data filtered by clutch time. Less rich, but still novel and fully reliable.
 
 **First-Possession-of-Quarter Scouting**:
 - Filter play-by-play: `EVENTMSGTYPE=12` (period begin) → find first offensive action
@@ -379,4 +388,55 @@ celticsML/
 | `openai-whisper` | latest | Audio transcription |
 | `yt-dlp` | latest | YouTube highlight/presser download |
 | `plotly` | latest | Interactive charts for website |
-| `astro` or `next` | latest | Static site generation |
+| `kats` | latest | Bayesian changepoint detection (optional, can start with ruptures only) |
+| `astro` | latest | Static site generation (chosen over Next.js — pure static output, simpler) |
+
+---
+
+## Operational Concerns
+
+### Initial Data Backfill
+
+On first run, need the current season's data for all 30 teams. At ~10 endpoints per game, ~1200 games played by mid-season, 1-2 seconds per request:
+- Estimated backfill time: **4-6 hours**
+- Strategy: Run `scripts/backfill.py` overnight on first setup. Cache all raw JSON. After initial backfill, only pull new games incrementally (2-3 games per day, ~30 seconds).
+- Pre-scraped datasets available as fallback: `DomSamangy/NBA_Shots_04_25` and `DomSamangy/NBA_Play_Types_12_25` on GitHub.
+
+### Error Handling
+
+- **Data pull failures**: Log failed requests with endpoint + params. Retry 3x with exponential backoff. If still failing, skip and flag in report as "partial data — [endpoint] unavailable."
+- **Claude API failures**: Retry 2x. If down, generate a stats-only report without natural language synthesis (structured JSON → template-rendered HTML).
+- **Stale data detection**: Before publishing, verify the game data timestamp matches the expected game. If data is >24 hours old for a "today" game, halt and warn.
+- **Logging**: Python `logging` module to `logs/` directory. One log per run. Print summary at end: endpoints hit, failures, report generated Y/N.
+
+### Testing Strategy
+
+- **Unit tests for statistical computations**: garbage time filter, Bayesian shrinkage, Shannon entropy, z-score calculations. Each gets 2-3 known-answer test cases.
+- **Integration test**: Pull one known historical game (e.g., 2024 Finals Game 1), run the full pipeline, verify output contains expected sections and reasonable numbers.
+- **Validation against Cleaning the Glass**: For garbage time filter, compare our filtered stats against CTG's published numbers for a sample of teams. Tolerance: within 1% on OffRtg/DefRtg.
+- **Clutch classifier validation**: Compare our season-level play-type distribution against Synergy's published distribution. Each type should be within 3 percentage points.
+- **No tests for Claude output quality** — this is validated by human review of the first 5-10 reports.
+
+### Endpoint Criticality
+
+| Endpoint | Criticality | Fallback |
+|----------|-------------|----------|
+| `PlayByPlayV3` | **Critical** — everything depends on it | `cdn.nba.com` live PBP feed, `pbpstats` |
+| `SynergyPlayTypes` | **High** — playbook builder needs it | Pre-scraped data from DomSamangy repos |
+| `ShotChartDetail` | **High** — shot zone analysis | `pbpstats` shot data |
+| `LeagueSeasonMatchups` | **Medium** — matchup analysis | Degrade gracefully, skip matchup section |
+| `LeagueDashLineups` | **Medium** — lineup analysis | `pbpstats` lineup data |
+| `LeagueDashPtStats` | **Low** — tracking stats are supplemental | Skip tracking metrics, use PBP-derived stats |
+| `BoxScoreSummaryV2` (Officials) | **Low** — ref analysis is Phase 4 | Scrape Basketball Reference |
+
+### Twitter Posting
+
+Manual copy-paste for V1. No Twitter API integration. The value is in the content, not the automation. Revisit automation if posting cadence exceeds 1-2 posts per game day.
+
+### PlayByPlayV3 vs V2
+
+This spec uses **PlayByPlayV3** exclusively. V2 is deprecated and returns empty JSON. All event type references use V3's `actionType`/`subType` string fields, not V2's integer `EVENTMSGTYPE` codes. Where the spec references `EVENTMSGTYPE` codes for clarity (e.g., timeout = type 9), these are conceptual — the actual implementation parses V3's string-based action types.
+
+### Whisper Model Choice
+
+Use **Whisper medium** for development (fits in ~5GB VRAM, runs on M-series Macs). Upgrade to **large-v3** only if transcription quality on basketball commentary is insufficient. For CPU-only environments, use **Whisper small** and accept lower accuracy — commentary mining is supplemental, not critical path.
