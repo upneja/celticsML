@@ -1,9 +1,37 @@
+# Data, outputs, and logs (generated at runtime)
 /data/
 /output/
 /logs/
+
+# Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+
+# Environment
 .env
+.env.*
 .venv/
+venv/
+env/
+
+# Secrets / keys
+*.key
+*.pem
+
+# macOS
+.DS_Store
+
+# Node / site
 node_modules/
 site/dist/
+
+# IDE
+.vscode/
+.idea/
